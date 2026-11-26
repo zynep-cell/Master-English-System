@@ -193,6 +193,9 @@
         .vibe-media-box img {
             width: 100%; height: 100%; object-fit: cover; display: block;
         }
+        .vibe-embed-frame {
+            width: 100%; height: 100%; border: 0; display: block; background: #ffffff;
+        }
         .vibe-placeholder-visual {
             width: 100%; height: 100%;
             display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -289,6 +292,12 @@
                 break-inside: avoid;
                 page-break-inside: avoid;
                 background: #fff !important;
+            }
+            .vibe-print-sheet .vibe-media-box img {
+                width: 100% !important;
+                height: 100% !important;
+                object-fit: cover !important;
+                display: block !important;
             }
             .vibe-print-sheet .vibe-front-footer-row { display: none !important; }
             .vibe-print-sheet .vibe-yours-textarea {
@@ -542,7 +551,7 @@
 
                 <div class="vibe-format-hint">
                     <strong>Desteklenen alanlar:</strong> <code>PHRASE</code>, <code>TR</code>, <code>VIBE</code>, <code>EXAMPLE1</code>, <code>EXAMPLE1_TR</code>, <code>EXAMPLE2</code>, <code>EXAMPLE2_TR</code>, <code>TAGS</code>, <code>IMAGE_URL</code>.<br>
-                    Bir URL ekranda veya indirmede engellenirse kart üzerindeki <strong>📁 Görsel Seç</strong> butonuyla doğrudan cihazından da görsel ekleyebilirsin.
+                    <code>IMAGE_URL</code> kart içinde gömülü küçük pencere olarak açılır (<code>localStorage</code> şişmez). Yazdırmada çıkması için <strong>📁 Görsel Seç</strong> ile dosya ekleyebilirsin.
                 </div>
             </div>
 
@@ -972,9 +981,9 @@
     let vibeCurrentIndex = 0;
     let vibeIsFlipped = false;
     let vibeDraftCard = null;
+    let vibeDraftLocalBlob = null;
     let vibeIdbPromise = null;
     const vibeObjectUrlCache = new Map();
-    const vibeFailedUrlSet = new Set();
 
     function loadVibeVaultFromStorage() {
         try {
@@ -1097,110 +1106,6 @@
         });
     }
 
-    function normalizeImageUrlCandidate(rawUrl) {
-        let u = (rawUrl || '').trim();
-        if (!u) return '';
-        u = u.replace(/^<|>$/g, '').trim();
-
-        // Google Drive paylaşım linkini doğrudan görsel bağlantısına çevir
-        const driveFileMatch = u.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
-        if (driveFileMatch && driveFileMatch[1]) {
-            return `https://drive.google.com/uc?export=view&id=${driveFileMatch[1]}`;
-        }
-        const driveOpenMatch = u.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-        if (u.includes('drive.google.com') && driveOpenMatch && driveOpenMatch[1]) {
-            return `https://drive.google.com/uc?export=view&id=${driveOpenMatch[1]}`;
-        }
-
-        // Dropbox paylaşım linkini doğrudan indirme/görsel formatına çevir
-        if (u.includes('dropbox.com')) {
-            u = u.replace('www.dropbox.com', 'dl.dropboxusercontent.com').replace(/[?&]dl=0\b/, '?dl=1');
-        }
-
-        return u;
-    }
-
-    function buildProxyCandidates(url) {
-        const encoded = encodeURIComponent(url);
-        return [
-            `https://images.weserv.nl/?url=${encodeURIComponent(url.replace(/^https?:\/\//i, ''))}&output=png`,
-            `https://corsproxy.io/?${encoded}`,
-            `https://api.allorigins.win/raw?url=${encoded}`
-        ];
-    }
-
-    async function fetchImageBlobWithFallback(url) {
-        if (!url) return null;
-        if (url.startsWith('data:image/')) {
-            try {
-                const res = await fetch(url);
-                const b = await res.blob();
-                if (b && b.type && b.type.startsWith('image/')) return b;
-            } catch (e) {}
-            return null;
-        }
-
-        const attempts = [url, ...buildProxyCandidates(url)];
-        for (let i = 0; i < attempts.length; i++) {
-            const candidate = attempts[i];
-            if (vibeFailedUrlSet.has(candidate)) continue;
-            try {
-                const resp = await fetch(candidate, { mode: 'cors' });
-                if (!resp.ok) {
-                    vibeFailedUrlSet.add(candidate);
-                    continue;
-                }
-                const blob = await resp.blob();
-                if (blob && blob.type && blob.type.startsWith('image/')) {
-                    return blob;
-                }
-                // Bazı sunucular Content-Type boş/octet-stream döndürebilir; Image ile test et
-                if (blob && blob.size > 0) {
-                    const testOk = await canLoadBlobAsImage(blob);
-                    if (testOk) {
-                        return new Blob([blob], { type: blob.type || 'image/png' });
-                    }
-                }
-                vibeFailedUrlSet.add(candidate);
-            } catch (e) {
-                vibeFailedUrlSet.add(candidate);
-            }
-        }
-        return null;
-    }
-
-    function canLoadBlobAsImage(blob) {
-        return new Promise((resolve) => {
-            try {
-                const objUrl = URL.createObjectURL(blob);
-                const im = new Image();
-                im.onload = () => {
-                    URL.revokeObjectURL(objUrl);
-                    resolve(true);
-                };
-                im.onerror = () => {
-                    URL.revokeObjectURL(objUrl);
-                    resolve(false);
-                };
-                im.src = objUrl;
-            } catch (e) {
-                resolve(false);
-            }
-        });
-    }
-
-    async function cacheRemoteImageInIDB(cardId, imageUrl) {
-        if (!cardId || !imageUrl) return false;
-        const blob = await fetchImageBlobWithFallback(imageUrl);
-        if (!blob) return false;
-        const saved = await saveImageBlobToIDB(cardId, blob, imageUrl);
-        if (saved && vibeObjectUrlCache.has(cardId)) {
-            try { URL.revokeObjectURL(vibeObjectUrlCache.get(cardId)); } catch (e) {}
-            vibeObjectUrlCache.delete(cardId);
-        }
-        return saved;
-    }
-
     async function getObjectUrlForCard(card) {
         if (!card || !card.id) return null;
         if (vibeObjectUrlCache.has(card.id)) {
@@ -1232,27 +1137,27 @@
         }
 
         if (vibeDraftCard) {
-            const reader = new FileReader();
-            reader.onload = () => {
-                vibeDraftCard.imageUrl = String(reader.result || '');
-                vibeDraftCard.hasLocalOverride = true;
-                setVibeAlert('vibe-composer-alert', 'success', '✅ Seçilen görsel önizleme kartına eklendi.');
-                renderVibeVault();
-            };
-            reader.readAsDataURL(file);
+            vibeDraftLocalBlob = file;
+            vibeDraftCard.hasLocalFile = true;
+            setVibeAlert('vibe-composer-alert', 'success', '✅ Seçilen görsel önizlemeye eklendi. Arşive eklediğinde kalıcı kaydedilecek.');
+            renderVibeVault();
             return;
         }
 
         if (!vibeCards.length) return;
         const card = vibeCards[vibeCurrentIndex];
-        await saveImageBlobToIDB(card.id, file, 'local-file');
+        const saved = await saveImageBlobToIDB(card.id, file, 'local-file');
         if (vibeObjectUrlCache.has(card.id)) {
             try { URL.revokeObjectURL(vibeObjectUrlCache.get(card.id)); } catch (e) {}
             vibeObjectUrlCache.delete(card.id);
         }
-        card.hasStoredImage = true;
+        card.hasLocalFile = true;
         saveVibeVaultToStorage();
-        setVibeAlert('vibe-export-alert', 'success', `✅ Görsel Kart #${card.number} için kaydedildi. Ekranda, PNG indirmede ve yazdırmada görünecek.`);
+        if (saved) {
+            setVibeAlert('vibe-export-alert', 'success', `✅ Görsel Kart #${card.number} için kaydedildi. Ekranda ve Yazdır çıktısında görünecek.`);
+        } else {
+            setVibeAlert('vibe-export-alert', 'info', `Görsel Kart #${card.number} için bu oturumda yüklendi.`);
+        }
         renderVibeVault();
     }
 
@@ -1339,7 +1244,7 @@
                 .filter(Boolean);
         }
 
-        let imageUrl = normalizeImageUrlCandidate(fields.IMAGE_URL);
+        let imageUrl = fields.IMAGE_URL.trim().replace(/^<|>$/g, '').trim();
         if (imageUrl && !/^https?:\/\//i.test(imageUrl) && !imageUrl.startsWith('data:image/')) {
             imageUrl = '';
         }
@@ -1372,6 +1277,7 @@
 
         if (result.errors.length > 0) {
             vibeDraftCard = null;
+            vibeDraftLocalBlob = null;
             setVibeAlert('vibe-composer-alert', 'error', 'Kart oluşturulamadı. Lütfen şu alanları kontrol edin:\n' + result.errors.join('\n'));
             renderVibeVault();
             return;
@@ -1379,21 +1285,24 @@
 
         if (isDuplicatePhrase(result.card.phrase)) {
             vibeDraftCard = null;
+            vibeDraftLocalBlob = null;
             setVibeAlert('vibe-composer-alert', 'error', `"${result.card.phrase}" ifadesi arşivde zaten kayıtlı. Mükerrer kart oluşturulmadı.`);
             renderVibeVault();
             return;
         }
 
         const nextNum = String(vibeCards.length + 1).padStart(3, '0');
+        vibeDraftLocalBlob = null;
         vibeDraftCard = {
             ...result.card,
             id: 'vibe_draft_' + Date.now(),
             number: nextNum,
-            isPreview: true
+            isPreview: true,
+            hasLocalFile: false
         };
         vibeIsFlipped = false;
 
-        setVibeAlert('vibe-composer-alert', 'info', `Önizleme hazır (#${nextNum}). Görsel açılmazsa proxy/yedek denenir veya kart altından dosya seçebilirsin.`);
+        setVibeAlert('vibe-composer-alert', 'info', `Önizleme hazır (#${nextNum}). Bağlantı kart içinde küçük pencerede açılır; kaydetmek için "Arşive Ekle" butonuna bas.`);
         renderVibeVault();
     }
 
@@ -1421,6 +1330,9 @@
         const permanentId = 'vibe_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
         const newNumber = String(vibeCards.length + 1).padStart(3, '0');
 
+        // localStorage'a büyük base64 yazmamak için data:image URL'leri yalnız URL alanında tutmuyoruz
+        const cleanUrl = (candidate.imageUrl || '').startsWith('data:image/') ? '' : (candidate.imageUrl || '');
+
         const newRecord = {
             id: permanentId,
             number: newNumber,
@@ -1432,24 +1344,21 @@
             example2: candidate.example2,
             example2Tr: candidate.example2Tr,
             tags: candidate.tags || [],
-            imageUrl: candidate.imageUrl || '',
+            imageUrl: cleanUrl,
             userSentence: '',
-            hasStoredImage: false,
+            hasLocalFile: Boolean(vibeDraftLocalBlob),
             createdAt: new Date().toISOString()
         };
 
         vibeCards.push(newRecord);
         saveVibeVaultToStorage();
 
-        if (newRecord.imageUrl) {
-            const cached = await cacheRemoteImageInIDB(newRecord.id, newRecord.imageUrl);
-            if (cached) {
-                newRecord.hasStoredImage = true;
-                saveVibeVaultToStorage();
-            }
+        if (vibeDraftLocalBlob) {
+            await saveImageBlobToIDB(permanentId, vibeDraftLocalBlob, 'local-file');
         }
 
         vibeDraftCard = null;
+        vibeDraftLocalBlob = null;
         vibeCurrentIndex = vibeCards.length - 1;
         vibeIsFlipped = false;
 
@@ -1461,6 +1370,7 @@
     function clearVibeComposer() {
         document.getElementById('vibe-raw-input').value = '';
         vibeDraftCard = null;
+        vibeDraftLocalBlob = null;
         setVibeAlert('vibe-composer-alert', '', '');
         renderVibeVault();
     }
@@ -1479,125 +1389,47 @@ IMAGE_URL: https://images.unsplash.com/photo-1516979187457-637abb4f9353?auto=for
         setVibeAlert('vibe-composer-alert', 'info', 'Örnek kart metni kutuya yerleştirildi. "Önizle" butonuna basabilirsin.');
     }
 
-    function renderPlaceholderIntoMediaBox(parent, phraseText, subText) {
-        if (!parent) return;
-        parent.innerHTML = `
-            <div class="vibe-placeholder-visual">
-                <div class="vibe-placeholder-icon">🖼️</div>
-                <div class="vibe-placeholder-text">${escapeHtml(phraseText || 'Görsel')}</div>
-                <div class="vibe-placeholder-sub">${escapeHtml(subText || 'Görsel yüklenemedi')}</div>
-            </div>
-        `;
-    }
-
     function buildCardVisualHtml(card, isPreview) {
         const safePhrase = escapeHtml(card.phrase || 'Kart');
+
+        // Önizlemede kullanıcı yerel dosya seçtiyse anında göster
+        if (isPreview && vibeDraftLocalBlob) {
+            const tempUrl = URL.createObjectURL(vibeDraftLocalBlob);
+            return `<img src="${escapeHtml(tempUrl)}" alt="${safePhrase}" onload="setTimeout(()=>URL.revokeObjectURL('${escapeHtml(tempUrl)}'), 4000)">`;
+        }
+
+        // Arşivdeki kartta yerel dosya varsa önce IndexedDB'den yüklenir (hydrateStoredImageIntoDom)
+        if (!isPreview && card.hasLocalFile) {
+            return `
+                <div class="vibe-placeholder-visual">
+                    <div class="vibe-placeholder-icon">🖼️</div>
+                    <div class="vibe-placeholder-text">${safePhrase}</div>
+                    <div class="vibe-placeholder-sub">Kayıtlı görsel yükleniyor...</div>
+                </div>
+            `;
+        }
+
         if (!card.imageUrl) {
             return `
                 <div class="vibe-placeholder-visual">
                     <div class="vibe-placeholder-icon">✨</div>
                     <div class="vibe-placeholder-text">${safePhrase}</div>
-                    <div class="vibe-placeholder-sub">Görsel bağlantısı eklenmemiş</div>
+                    <div class="vibe-placeholder-sub">Görsel bağlantısı veya dosya eklenmemiş</div>
                 </div>
             `;
         }
+
+        // URL kart içinde gömülü küçük pencere (iframe) olarak açılır
         const safeUrl = escapeHtml(card.imageUrl);
         return `
-            <img
+            <iframe
                 src="${safeUrl}"
-                alt="${safePhrase}"
-                data-vibe-card-id="${escapeHtml(card.id)}"
-                data-vibe-orig-src="${safeUrl}"
-                data-vibe-is-preview="${isPreview ? '1' : '0'}"
-                data-fallback-step="0"
-                crossorigin="anonymous"
-                onload="handleVibeImgLoad(this)"
-                onerror="handleVibeImgError(this)"
-            >
+                title="${safePhrase}"
+                class="vibe-embed-frame"
+                loading="lazy"
+                referrerpolicy="no-referrer"
+            ></iframe>
         `;
-    }
-
-    function handleVibeImgLoad(imgEl) {
-        const cardId = imgEl.getAttribute('data-vibe-card-id');
-        const origSrc = imgEl.getAttribute('data-vibe-orig-src');
-        const isPreview = imgEl.getAttribute('data-vibe-is-preview') === '1';
-
-        // Ekrana yüklendiyse ve IDB'de henüz yoksa arka planda blob olarak kaydetmeyi dene
-        if (!isPreview && cardId && origSrc && origSrc.startsWith('http')) {
-            getImageBlobFromIDB(cardId).then(async (existingBlob) => {
-                if (!existingBlob) {
-                    const saved = await cacheRemoteImageInIDB(cardId, origSrc);
-                    if (saved) {
-                        const idx = vibeCards.findIndex(c => c.id === cardId);
-                        if (idx !== -1) {
-                            vibeCards[idx].hasStoredImage = true;
-                            saveVibeVaultToStorage();
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    function handleVibeImgError(imgEl) {
-        const origSrc = imgEl.getAttribute('data-vibe-orig-src') || '';
-        const phraseText = imgEl.getAttribute('alt') || 'Görsel';
-        const cardId = imgEl.getAttribute('data-vibe-card-id') || '';
-        const isPreview = imgEl.getAttribute('data-vibe-is-preview') === '1';
-        const step = parseInt(imgEl.getAttribute('data-fallback-step') || '0', 10);
-
-        if (origSrc.startsWith('http')) {
-            const proxies = buildProxyCandidates(origSrc);
-            // Adım 0: crossorigin olmadan doğrudan dene (ekranda açılma şansını artırır)
-            if (step === 0 && imgEl.hasAttribute('crossorigin')) {
-                imgEl.setAttribute('data-fallback-step', '1');
-                imgEl.removeAttribute('crossorigin');
-                imgEl.src = origSrc;
-                return;
-            }
-            // Adım 1..N: yedek görsel/proxy adaylarını dene
-            const proxyIdx = imgEl.hasAttribute('crossorigin') ? step : step - 1;
-            if (proxyIdx >= 0 && proxyIdx < proxies.length) {
-                imgEl.setAttribute('data-fallback-step', String(step + 1));
-                imgEl.removeAttribute('crossorigin');
-                imgEl.src = proxies[proxyIdx];
-                return;
-            }
-        }
-
-        // Tüm yöntemler başarısızsa blob fetch ile son bir şans daha dene
-        if (origSrc.startsWith('http') && imgEl.getAttribute('data-blob-retried') !== '1') {
-            imgEl.setAttribute('data-blob-retried', '1');
-            fetchImageBlobWithFallback(origSrc).then(async (blob) => {
-                if (!imgEl.isConnected) return;
-                if (blob) {
-                    if (!isPreview && cardId) {
-                        await saveImageBlobToIDB(cardId, blob, origSrc);
-                        const idx = vibeCards.findIndex(c => c.id === cardId);
-                        if (idx !== -1) {
-                            vibeCards[idx].hasStoredImage = true;
-                            saveVibeVaultToStorage();
-                        }
-                    }
-                    const objUrl = URL.createObjectURL(blob);
-                    if (cardId && !isPreview) vibeObjectUrlCache.set(cardId, objUrl);
-                    imgEl.src = objUrl;
-                } else {
-                    renderPlaceholderIntoMediaBox(
-                        imgEl.parentElement,
-                        phraseText,
-                        'Bağlantı engellendi — "📁 Görsel Seç" ile ekle'
-                    );
-                }
-            });
-            return;
-        }
-
-        renderPlaceholderIntoMediaBox(
-            imgEl.parentElement,
-            phraseText,
-            'Bağlantı engellendi — "📁 Görsel Seç" ile ekle'
-        );
     }
 
     function buildSingleCardHtml(card, isPreview) {
@@ -1689,22 +1521,14 @@ IMAGE_URL: https://images.unsplash.com/photo-1516979187457-637abb4f9353?auto=for
     }
 
     async function hydrateStoredImageIntoDom(card) {
-        if (!card || !card.id) return;
+        if (!card || !card.id || !card.hasLocalFile) return;
         const objUrl = await getObjectUrlForCard(card);
         if (!objUrl) return;
         const container = document.getElementById('vibe-archive-area');
         if (!container) return;
         const mediaBox = container.querySelector('.vibe-media-box');
         if (!mediaBox) return;
-        const img = mediaBox.querySelector('img');
-        if (img) {
-            if (img.getAttribute('src') !== objUrl) {
-                img.setAttribute('crossorigin', 'anonymous');
-                img.src = objUrl;
-            }
-        } else {
-            mediaBox.innerHTML = `<img src="${escapeHtml(objUrl)}" alt="${escapeHtml(card.phrase || 'Kart')}" crossorigin="anonymous">`;
-        }
+        mediaBox.innerHTML = `<img src="${escapeHtml(objUrl)}" alt="${escapeHtml(card.phrase || 'Kart')}">`;
     }
 
     function renderVibeVault() {
@@ -1753,6 +1577,7 @@ IMAGE_URL: https://images.unsplash.com/photo-1516979187457-637abb4f9353?auto=for
     function navigateVibeCard(delta) {
         if (vibeDraftCard) {
             vibeDraftCard = null;
+            vibeDraftLocalBlob = null;
             setVibeAlert('vibe-composer-alert', '', '');
         }
         if (!vibeCards.length) return;
@@ -1795,6 +1620,7 @@ IMAGE_URL: https://images.unsplash.com/photo-1516979187457-637abb4f9353?auto=for
     async function deleteCurrentVibeCard() {
         if (vibeDraftCard) {
             vibeDraftCard = null;
+            vibeDraftLocalBlob = null;
             setVibeAlert('vibe-composer-alert', 'info', 'Önizleme kartı kapatıldı.');
             renderVibeVault();
             return;
@@ -1816,7 +1642,7 @@ IMAGE_URL: https://images.unsplash.com/photo-1516979187457-637abb4f9353?auto=for
         renderVibeVault();
     }
 
-    // --- PNG İNDİRME VE YAZDIRMA GÖRSEL ÇÖZÜMLERİ ---
+    // --- PNG İNDİRME VE YAZDIRMA ---
     function wrapCanvasText(ctx, text, x, y, maxWidth, lineHeight) {
         const paragraphs = String(text || '').split('\n');
         let curY = y;
@@ -1857,75 +1683,26 @@ IMAGE_URL: https://images.unsplash.com/photo-1516979187457-637abb4f9353?auto=for
         ctx.closePath();
     }
 
-    function tryExtractCanvasFromLoadedImgElement(cardId) {
-        const container = document.getElementById('vibe-archive-area');
-        if (!container) return null;
-        const imgEl = container.querySelector(`img[data-vibe-card-id="${cardId}"]`) || container.querySelector('.vibe-media-box img');
-        if (!imgEl || !imgEl.complete || !(imgEl.naturalWidth > 0)) return null;
+    async function loadLocalImageForCanvas(card) {
+        if (!card) return null;
+        const blob = await getImageBlobFromIDB(card.id);
+        if (!blob) return null;
         try {
-            const tempCanvas = document.createElement('canvas');
-            tempCanvas.width = imgEl.naturalWidth;
-            tempCanvas.height = imgEl.naturalHeight;
-            const tctx = tempCanvas.getContext('2d');
-            tctx.drawImage(imgEl, 0, 0);
-            // Tainted (CORS bozuk) olup olmadığını test et
-            tempCanvas.toDataURL('image/png');
-            return tempCanvas;
+            const tempUrl = URL.createObjectURL(blob);
+            const loaded = await new Promise((resolve) => {
+                const im = new Image();
+                im.onload = () => resolve(im);
+                im.onerror = () => resolve(null);
+                im.src = tempUrl;
+            });
+            URL.revokeObjectURL(tempUrl);
+            return loaded;
         } catch (e) {
             return null;
         }
     }
 
-    async function loadCorsSafeImageForCanvas(card) {
-        if (!card) return { img: null, corsError: false };
-
-        // 1. Önce IndexedDB'de saklanan görseli kontrol et
-        const storedBlob = await getImageBlobFromIDB(card.id);
-        if (storedBlob) {
-            try {
-                const tempUrl = URL.createObjectURL(storedBlob);
-                const loaded = await new Promise((resolve) => {
-                    const im = new Image();
-                    im.onload = () => resolve(im);
-                    im.onerror = () => resolve(null);
-                    im.src = tempUrl;
-                });
-                URL.revokeObjectURL(tempUrl);
-                if (loaded) return { img: loaded, corsError: false };
-            } catch (e) {}
-        }
-
-        // 2. Ekranda halihazırda CORS temiz yüklenmiş bir görsel varsa kullan
-        const domCanvas = tryExtractCanvasFromLoadedImgElement(card.id);
-        if (domCanvas) {
-            return { img: domCanvas, corsError: false };
-        }
-
-        if (!card.imageUrl) {
-            return { img: null, corsError: false };
-        }
-
-        // 3. Doğrudan ve yedek proxy kaynaklarından blob olarak çekmeyi dene
-        const fetchedBlob = await fetchImageBlobWithFallback(card.imageUrl);
-        if (fetchedBlob) {
-            await saveImageBlobToIDB(card.id, fetchedBlob, card.imageUrl);
-            try {
-                const tempUrl = URL.createObjectURL(fetchedBlob);
-                const loaded = await new Promise((resolve) => {
-                    const im = new Image();
-                    im.onload = () => resolve(im);
-                    im.onerror = () => resolve(null);
-                    im.src = tempUrl;
-                });
-                URL.revokeObjectURL(tempUrl);
-                if (loaded) return { img: loaded, corsError: false };
-            } catch (e) {}
-        }
-
-        return { img: null, corsError: true };
-    }
-
-    async function renderCardFaceToCanvas(card, faceSide, imgResult) {
+    async function renderCardFaceToCanvas(card, faceSide, localImg) {
         const width = 900;
         const height = 1140;
         const canvas = document.createElement('canvas');
@@ -1977,31 +1754,31 @@ IMAGE_URL: https://images.unsplash.com/photo-1516979187457-637abb4f9353?auto=for
             drawRoundRect(ctx, imgBoxX, imgBoxY, imgBoxW, imgBoxH, 24);
             ctx.fill();
 
-            if (imgResult && imgResult.img) {
+            if (localImg) {
                 ctx.save();
                 drawRoundRect(ctx, imgBoxX, imgBoxY, imgBoxW, imgBoxH, 24);
                 ctx.clip();
 
-                const iw = imgResult.img.naturalWidth || imgResult.img.width;
-                const ih = imgResult.img.naturalHeight || imgResult.img.height;
+                const iw = localImg.naturalWidth || localImg.width;
+                const ih = localImg.naturalHeight || localImg.height;
                 const scale = Math.max(imgBoxW / iw, imgBoxH / ih);
                 const dw = iw * scale;
                 const dh = ih * scale;
                 const dx = imgBoxX + (imgBoxW - dw) / 2;
                 const dy = imgBoxY + (imgBoxH - dh) / 2;
-                ctx.drawImage(imgResult.img, dx, dy, dw, dh);
+                ctx.drawImage(localImg, dx, dy, dw, dh);
                 ctx.restore();
             } else {
                 ctx.fillStyle = '#64748b';
-                ctx.font = 'bold 26px "Segoe UI", Tahoma, sans-serif';
+                ctx.font = 'bold 25px "Segoe UI", Tahoma, sans-serif';
                 ctx.textAlign = 'center';
                 ctx.fillText(
-                    card.imageUrl ? 'Görsel CORS kısıtlaması nedeniyle PNG\'ye eklenemedi' : 'Görsel eklenmemiş',
+                    card.imageUrl ? 'Dış bağlantı küçük pencere olarak gösterilir' : 'Görsel eklenmemiş',
                     imgBoxX + imgBoxW / 2,
                     imgBoxY + imgBoxH / 2 - 18
                 );
                 ctx.font = '21px "Segoe UI", Tahoma, sans-serif';
-                ctx.fillText('Kart altındaki "📁 Görsel Seç" ile dosya ekleyebilirsin', imgBoxX + imgBoxW / 2, imgBoxY + imgBoxH / 2 + 22);
+                ctx.fillText('PNG içine sabit görsel koymak için "📁 Görsel Seç" kullan', imgBoxX + imgBoxW / 2, imgBoxY + imgBoxH / 2 + 20);
                 ctx.textAlign = 'left';
             }
         } else {
@@ -2133,18 +1910,17 @@ IMAGE_URL: https://images.unsplash.com/photo-1516979187457-637abb4f9353?auto=for
 
         setVibeAlert('vibe-export-alert', 'info', `Kart #${card.number} PNG olarak hazırlanıyor...`);
 
-        const imgResult = await loadCorsSafeImageForCanvas(card);
-
         try {
-            const canvas = await renderCardFaceToCanvas(card, activeSide, imgResult);
+            const localImg = await loadLocalImageForCanvas(card);
+            const canvas = await renderCardFaceToCanvas(card, activeSide, localImg);
             const dataUrl = canvas.toDataURL('image/png');
             triggerPngDownload(dataUrl, `english-vibe-vault-${card.number}-${slug}-${activeSide}.png`);
 
-            if (card.imageUrl && imgResult.corsError) {
+            if (!localImg && card.imageUrl && activeSide === 'front') {
                 setVibeAlert(
                     'vibe-export-alert',
-                    'error',
-                    'Harici görsel sunucusu CORS/erişim engeli koyduğu için PNG dosyası yer tutucu ile indirildi. Kart üzerindeki "📁 Görsel Seç" butonundan bilgisayarındaki görseli seçersen hem ekranda hem PNG\'de hem de yazdırmada sorunsuz çıkar.'
+                    'info',
+                    `Kart #${card.number} PNG indirildi. Dış bağlantılar tarayıcı güvenliği yüzünden PNG içinde yer tutucu ile çıkar; sabit görsel için "📁 Görsel Seç" kullanabilirsin.`
                 );
             } else {
                 setVibeAlert('vibe-export-alert', 'success', `✅ Kart #${card.number} PNG olarak indirildi.`);
@@ -2153,7 +1929,7 @@ IMAGE_URL: https://images.unsplash.com/photo-1516979187457-637abb4f9353?auto=for
             setVibeAlert(
                 'vibe-export-alert',
                 'error',
-                'Tarayıcı güvenlik kısıtlaması nedeniyle PNG oluşturulamadı. Kart üzerindeki "📁 Görsel Seç" ile görseli cihazdan yükleyebilir veya "Yazdır" butonunu kullanabilirsin.'
+                'PNG oluşturulamadı. Kartı yazdırmak için "Yazdır" butonunu kullanabilirsin.'
             );
         }
     }
@@ -2180,32 +1956,35 @@ IMAGE_URL: https://images.unsplash.com/photo-1516979187457-637abb4f9353?auto=for
             ? card.tags.map(t => `<span class="vibe-sticker-badge">${escapeHtml(t)}</span>`).join('')
             : `<span class="vibe-sticker-badge">VIBE</span>`;
 
-        // Yazdırma sırasında IDB'de kayıtlı blob varsa veya canvas üretilebiliyorsa güvenli data URL kullan
-        let printImgSrc = card.imageUrl || '';
-        const storedBlob = await getImageBlobFromIDB(card.id);
-        if (storedBlob) {
-            printImgSrc = await new Promise((resolve) => {
+        // Önce IndexedDB'de kayıtlı yerel görseli kontrol et
+        let printImgDataUrl = '';
+        if (card.isPreview && vibeDraftLocalBlob) {
+            printImgDataUrl = await new Promise((resolve) => {
                 const reader = new FileReader();
-                reader.onload = () => resolve(String(reader.result || card.imageUrl || ''));
-                reader.onerror = () => resolve(card.imageUrl || '');
-                reader.readAsDataURL(storedBlob);
+                reader.onload = () => resolve(String(reader.result || ''));
+                reader.onerror = () => resolve('');
+                reader.readAsDataURL(vibeDraftLocalBlob);
             });
-        } else if (card.imageUrl) {
-            const imgRes = await loadCorsSafeImageForCanvas(card);
-            if (imgRes && imgRes.img) {
-                try {
-                    const tmpCanvas = document.createElement('canvas');
-                    tmpCanvas.width = imgRes.img.naturalWidth || imgRes.img.width;
-                    tmpCanvas.height = imgRes.img.naturalHeight || imgRes.img.height;
-                    tmpCanvas.getContext('2d').drawImage(imgRes.img, 0, 0);
-                    printImgSrc = tmpCanvas.toDataURL('image/png');
-                } catch (e) {}
+        } else {
+            const storedBlob = await getImageBlobFromIDB(card.id);
+            if (storedBlob) {
+                printImgDataUrl = await new Promise((resolve) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(String(reader.result || ''));
+                    reader.onerror = () => resolve('');
+                    reader.readAsDataURL(storedBlob);
+                });
             }
         }
 
-        const imgHtml = printImgSrc
-            ? `<img src="${escapeHtml(printImgSrc)}" alt="${phraseText}" onerror="this.parentElement.innerHTML='<div class=&quot;vibe-placeholder-visual&quot;><div class=&quot;vibe-placeholder-icon&quot;>🖼️</div><div class=&quot;vibe-placeholder-text&quot;>${phraseText}</div><div class=&quot;vibe-placeholder-sub&quot;>Görsel yüklenemedi</div></div>'">`
-            : `<div class="vibe-placeholder-visual"><div class="vibe-placeholder-icon">✨</div><div class="vibe-placeholder-text">${phraseText}</div><div class="vibe-placeholder-sub">Görsel eklenmemiş</div></div>`;
+        let imgHtml = '';
+        if (printImgDataUrl) {
+            imgHtml = `<img src="${escapeHtml(printImgDataUrl)}" alt="${phraseText}">`;
+        } else if (card.imageUrl) {
+            imgHtml = `<iframe src="${escapeHtml(card.imageUrl)}" title="${phraseText}" class="vibe-embed-frame"></iframe>`;
+        } else {
+            imgHtml = `<div class="vibe-placeholder-visual"><div class="vibe-placeholder-icon">✨</div><div class="vibe-placeholder-text">${phraseText}</div><div class="vibe-placeholder-sub">Görsel eklenmemiş</div></div>`;
+        }
 
         portal.innerHTML = `
             <div class="vibe-print-sheet">
